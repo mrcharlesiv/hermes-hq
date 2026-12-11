@@ -3,8 +3,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { setup, off, status, funnelOn, nousAccount, hermesHome, desktopTheme, desktopThemePath, hermesBackends, choosePort, publicUrl, connectLink, NextStep, nextStepText, relayable } from '../hermes-hq-connect.mjs'
+import { setup, off, status, funnelOn, nousAccount, hermesHome, desktopTheme, desktopThemePath, hermesBackends, choosePort, publicUrl, connectLink, NextStep, nextStepText, relayable, backgroundJobs, systemDeps } from '../hermes-hq-connect.mjs'
 
 const HOME = '/Users/new'
 const jwt = (claims) => ['e30', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'x'.repeat(120)].join('.')
@@ -342,33 +344,76 @@ test('status and off see the gatekeeper from before the rename', async () => {
 
 const LHOME = '/home/ubuntu'
 const UNITS = `${LHOME}/.config/systemd/user`
+const JOBS = `${LHOME}/.config/hermes-hq-edge/jobs`
 /** This account's own Tailscale, as setup installs it on Linux without admin rights. */
 const OWN_TS = `${LHOME}/.config/hermes-hq-edge/tailscale`
-/** A Linux computer as the tool would find it: systemd user services, loginctl lingering, Tailscale's operator.
- *  `hermesDir` is the folder Hermes says is its own (`hermes config path`); `tailscale: 'none'` is a computer without it,
- *  where setup installs this account's own (its download checks out unless `checksum: 'bad'`). */
-function linux({ running = true, nous = true, linger = false, lingerWithoutSudo = false, operator = false, systemd = true, hermesStarts = true, units = {}, hermesDir = `${LHOME}/.hermes`, tailscale = 'system', checksum = 'ok' } = {}) {
+/** A Linux computer as the tool would find it: systemd user services (or plain background processes in a container
+ *  without systemd), loginctl lingering, Tailscale's operator. `hermesDir` is the folder Hermes says is its own
+ *  (`hermes config path`); `tailscale: 'none'` is a computer without it, `tailscale: 'stopped-daemon'` has the CLI
+ *  without a running tailscaled, and `systemdBooted` simulates `/run/systemd/system` (true on a systemd host even
+ *  when `systemctl --user` is unreachable under su/sudo; false in a container without systemd). */
+function linux({ running = true, nous = true, linger = false, lingerWithoutSudo = false, operator = false, systemd = true, systemdBooted = systemd, uid = 1000, hermesStarts = true, tailscaleStarts = true, units = {}, hermesDir = `${LHOME}/.hermes`, tailscale = 'system', checksum = 'ok' } = {}) {
   const files = new Map(Object.entries(units)), ran = [], logs = [], active = new Set()
-  let backendNous = false, funnel = {}, lingering = linger, isOperator = operator
+  if (systemdBooted) files.set('/run/systemd/system', '')
+  let backendNous = false, funnel = {}, lingering = linger, isOperator = operator, nextPid = 2000
+  const procs = new Map(), killed = []
   // This account's own Tailscale: signed in once the person opens its link.
   const own = { signedIn: false, loginStarted: false }
   if (nous) files.set(`${hermesDir}/auth.json`, JSON.stringify({ providers: { nous: { access_token: jwt({ sub: 'user_owner', iss: 'https://portal.nousresearch.com' }) } } }))
   files.set(`${hermesDir}/.env`, '')
   const unitOf = (args) => args[args.length - 1]
+  const bgRunning = (kind) => [...procs.values()].some((p) => p.kind === kind)
   const tsRunning = { BackendState: 'Running', CertDomains: ['hermes-box.tail1.ts.net'], Self: { DNSName: 'hermes-box.tail1.ts.net.', Capabilities: ['https://tailscale.com/cap/funnel-ports?ports=443,8443,10000'] } }
   const deps = {
-    home: LHOME, uid: 1000, user: 'ubuntu', hostname: 'hermes-box.lan', platform: 'linux', arch: 'x64', node: '/usr/bin/node', path: '/usr/local/bin:/usr/bin:/bin',
-    which: (name) => (name === 'hermes' ? `${LHOME}/.local/bin/hermes` : name === 'tailscale' && tailscale === 'system' ? '/usr/bin/tailscale' : ''),
+    home: LHOME, uid, user: uid === 0 ? 'root' : 'ubuntu', hostname: 'hermes-box.lan', platform: 'linux', arch: 'x64', node: '/usr/bin/node', path: '/usr/local/bin:/usr/bin:/bin',
+    which: (name) => (name === 'hermes' ? `${LHOME}/.local/bin/hermes` : name === 'tailscale' && (tailscale === 'system' || tailscale === 'stopped-daemon') ? '/usr/bin/tailscale' : ''),
     exists: (p) => files.has(p) || p.endsWith('hermes-hq-edge.mjs') && !p.startsWith(LHOME),
-    read: (p) => { if (p.endsWith('hermes-hq-edge.mjs') && !p.startsWith(LHOME)) return EDGE_SOURCE; if (!files.has(p)) throw new Error('ENOENT ' + p); return files.get(p) },
+    read: (p) => {
+      if (p.endsWith('hermes-hq-edge.mjs') && !p.startsWith(LHOME)) return EDGE_SOURCE
+      const proc = /^\/proc\/(\d+)\/cmdline$/.exec(p)
+      if (proc) {
+        const entry = procs.get(Number(proc[1]))
+        if (!entry) throw new Error('ENOENT ' + p)
+        return entry.cmdline.replace(/ /g, '\0') + '\0'
+      }
+      if (!files.has(p)) throw new Error('ENOENT ' + p)
+      return files.get(p)
+    },
     write: (p, text) => files.set(p, text),
     copy: (from, to) => files.set(to, EDGE_SOURCE),
     remove: (p) => files.delete(p),
     sleep: async () => {},
     log: (line = '') => logs.push(line),
+    spawnDetached: (cmd, args, logFile, opts = {}) => {
+      const cmdline = [cmd, ...args].join(' ')
+      const pid = ++nextPid
+      const kind = cmdline.includes('hermes-hq-edge.mjs') ? 'edge'
+        : cmdline.includes('tailscaled') ? 'tailscale'
+        : /hermes\s+serve/.test(cmdline) ? 'hermes' : 'other'
+      ran.push(`spawn(${kind}) ${cmdline}`)
+      files.set(logFile, '')
+      if (opts.errFile) files.set(opts.errFile, '')
+      if (kind === 'hermes' && !hermesStarts) return pid
+      if (kind === 'tailscale' && !tailscaleStarts) return pid
+      procs.set(pid, { kind, cmdline, logFile, opts })
+      if (kind === 'hermes') {
+        running = true
+        backendNous = (files.get(`${hermesDir}/.env`) ?? '').includes('OAUTH_CLIENT_ID')
+      }
+      return pid
+    },
+    alive: (pid) => procs.has(pid),
+    kill: (pid, signal = 'SIGTERM') => {
+      killed.push([pid, signal])
+      const entry = procs.get(pid)
+      if (!entry) return false
+      procs.delete(pid)
+      if (entry.kind === 'hermes') running = false
+      return true
+    },
     fetchJson: async (url) => {
       if (url.includes(':9119/api/status')) return running ? { status: 200, body: { auth_required: backendNous, auth_providers: backendNous ? ['nous'] : [], auth_flows: backendNous ? ['cookie', 'native_pkce'] : ['cookie'] } } : { status: 0, body: null }
-      if (url.includes(':9139/api/status')) return active.has('hermes-hq-edge.service') ? { status: 200, body: {} } : { status: 0, body: null }
+      if (url.includes(':9139/api/status')) return active.has('hermes-hq-edge.service') || bgRunning('edge') ? { status: 200, body: {} } : { status: 0, body: null }
       if (url === 'https://pkgs.tailscale.com/stable/?mode=json') return { status: 200, body: { TarballsVersion: '1.102.5', Tarballs: { amd64: 'tailscale_1.102.5_amd64.tgz', arm64: 'tailscale_1.102.5_arm64.tgz' } } }
       return { status: 0, body: null }
     },
@@ -381,10 +426,17 @@ function linux({ running = true, nous = true, linger = false, lingerWithoutSudo 
       if (cmd === 'sha256sum') return { status: 0, stdout: `${checksum === 'ok' ? 'abc123' : 'f00d99'}  ${args[0]}\n` }
       if (cmd === 'tar') { const dir = args[args.indexOf('-C') + 1]; files.set(`${dir}/tailscale`, 'elf'); files.set(`${dir}/tailscaled`, 'elf'); return { status: 0 } }
       if (cmd === `${OWN_TS}/tailscale`) {
-        if (!active.has('hermes-hq-tailscale.service')) return { status: 1, stdout: '', stderr: 'failed to connect to local tailscaled; it doesn\'t appear to be running' }
+        if (!active.has('hermes-hq-tailscale.service') && !bgRunning('tailscale')) return { status: 1, stdout: '', stderr: 'failed to connect to local tailscaled; it doesn\'t appear to be running' }
         if (args[0] === 'up') { own.loginStarted = true; return { status: 1, stdout: '', stderr: '\nTo authenticate, visit:\n\n\thttps://login.tailscale.com/a/own123\n\ntimeout waiting for Tailscale service to enter a Running state' } }
         if (args[0] === 'status') return { status: 0, stdout: JSON.stringify(own.signedIn ? tsRunning : { BackendState: 'NeedsLogin', AuthURL: own.loginStarted ? 'https://login.tailscale.com/a/own123' : '', Self: {} }) }
         // Its own: serve and Funnel are this account's to change, no operator needed.
+        if (args[0] === 'serve' && args[1] === '--bg') {
+          const port = args[2].split('=')[1], key = `hermes-box.tail1.ts.net:${port}`
+          const { [key]: _, ...allow } = funnel.AllowFunnel ?? {}
+          funnel = { TCP: { ...(funnel.TCP ?? {}), [port]: { HTTPS: true } }, Web: { ...(funnel.Web ?? {}), [key]: { Handlers: { '/': { Proxy: args[3] } } } }, ...(Object.keys(allow).length ? { AllowFunnel: allow } : {}) }
+          return { status: 0 }
+        }
+        if (args[0] === 'serve' && args[2] === 'off') { funnel = {}; return { status: 0 } }
         if (args[0] === 'serve') return { status: 0, stdout: JSON.stringify(funnel) }
         if (args[0] === 'funnel' && args[1] === '--bg') {
           const port = args[2].split('=')[1]
@@ -393,6 +445,10 @@ function linux({ running = true, nous = true, linger = false, lingerWithoutSudo 
         }
         if (args[0] === 'funnel' && args[2] === 'off') { funnel = {}; return { status: 0 } }
         return { status: 1, stderr: 'unexpected: ' + args.join(' ') }
+      }
+      if (cmd === '/bin/ps' && args[0] === '-p') {
+        const entry = procs.get(Number(args[1]))
+        return entry ? { status: 0, stdout: entry.cmdline + '\n' } : { status: 1, stdout: '' }
       }
       if (cmd === '/bin/ps') return { status: 0, stdout: running ? `${LHOME}/.local/bin/hermes serve --port 9119\n` : '' }
       if (cmd === '/bin/sh') return { status: 0, stdout: [...files.keys()].filter((k) => k.startsWith(UNITS + '/')).join('\n') }
@@ -416,12 +472,20 @@ function linux({ running = true, nous = true, linger = false, lingerWithoutSudo 
       if (cmd === 'sudo' && args[0] === '/usr/bin/tailscale' && args[1] === 'set') { isOperator = true; return { status: 0 } }
       if (cmd.endsWith('hermes') && args[0] === 'auth') { files.set(`${hermesDir}/auth.json`, JSON.stringify({ nous: { access_token: jwt({ sub: 'user_owner', iss: 'https://portal.nousresearch.com' }) } })); return { status: 0 } }
       if (cmd.endsWith('hermes') && args[0] === 'dashboard') { files.set(`${hermesDir}/.env`, `HERMES_DASHBOARD_OAUTH_CLIENT_ID=agent:abc\nHERMES_DASHBOARD_PUBLIC_URL=${args[5].replace('/auth/callback', '')}\n`); return { status: 0 } }
+      if (cmd === '/usr/bin/tailscale' && tailscale === 'stopped-daemon') return { status: 1, stdout: '', stderr: 'failed to connect to local tailscaled; it doesn\'t appear to be running' }
       if (cmd === '/usr/bin/tailscale' && args[0] === 'set') return { status: isOperator ? 0 : 1, stderr: isOperator ? '' : 'Access denied: prefs write access denied' }
       if (cmd === '/usr/bin/tailscale' && args[0] === 'status') return { status: 0, stdout: JSON.stringify(tsRunning) }
       // Without operator rights Tailscale won't say what it serves: the tool must not guess a free port.
-      if (cmd === '/usr/bin/tailscale' && args[0] === 'serve') return isOperator ? { status: 0, stdout: JSON.stringify(funnel) } : { status: 1, stdout: '', stderr: 'Access denied' }
+      if (cmd === '/usr/bin/tailscale' && args[0] === 'serve' && args[1] === '--bg') {
+        if (!isOperator && uid !== 0) return { status: 1 }
+        const port = args[2].split('=')[1], key = `hermes-box.tail1.ts.net:${port}`
+        funnel = { TCP: { [port]: { HTTPS: true } }, Web: { [key]: { Handlers: { '/': { Proxy: args[3] } } } } }
+        return { status: 0 }
+      }
+      if (cmd === '/usr/bin/tailscale' && args[0] === 'serve' && args[2] === 'off') { funnel = {}; return { status: 0 } }
+      if (cmd === '/usr/bin/tailscale' && args[0] === 'serve') return isOperator || uid === 0 ? { status: 0, stdout: JSON.stringify(funnel) } : { status: 1, stdout: '', stderr: 'Access denied' }
       if (cmd === '/usr/bin/tailscale' && args[0] === 'funnel' && args[1] === '--bg') {
-        if (!isOperator) return { status: 1 }
+        if (!isOperator && uid !== 0) return { status: 1 }
         const port = args[2].split('=')[1]
         funnel = { TCP: { [port]: { HTTPS: true } }, Web: { [`hermes-box.tail1.ts.net:${port}`]: { Handlers: { '/': { Proxy: args[3] } } } }, AllowFunnel: { [`hermes-box.tail1.ts.net:${port}`]: true } }
         return { status: 0 }
@@ -430,7 +494,7 @@ function linux({ running = true, nous = true, linger = false, lingerWithoutSudo 
       return { status: 0, stdout: '' }
     },
   }
-  return { deps, files, ran, logs, own, state: () => ({ active, lingering, isOperator, running, funnel }) }
+  return { deps, files, ran, logs, own, procs, killed, state: () => ({ active, lingering, isOperator, running, funnel }) }
 }
 
 test('Linux, fresh: starts Hermes as a systemd user service, keeps it past logout, makes this account Tailscale\'s operator, and finishes with the QR', async () => {
@@ -496,10 +560,10 @@ test('Linux: a Hermes started by hand in a terminal is restarted by the person, 
   assert.equal(m.files.has(`${UNITS}/hermes-hq-hermes.service`), false)
 })
 
-test('Linux: no systemd user session (su, a container) stops before anything changes', async () => {
-  const m = linux({ systemd: false, running: false })
-  await assert.rejects(setup(m.deps), /systemd user services, which this session can't reach/)
-  assert.ok(!m.ran.some((c) => /register|restart|funnel --bg|sudo|enable/.test(c)))
+test('Linux: systemd host with unreachable user session (su/sudo) stops before anything changes, and mentions --no-systemd', async () => {
+  const m = linux({ systemd: false, systemdBooted: true, running: false })
+  await assert.rejects(setup(m.deps), /systemd user services, which this session can't reach.*--no-systemd/)
+  assert.ok(!m.ran.some((c) => /register|restart|funnel --bg|sudo|enable|spawn/.test(c)))
 })
 
 test('Linux --dry-run says it would linger, set the operator and start Hermes, and does none of it', async () => {
@@ -562,10 +626,16 @@ const SIGN_IN = 'To continue:\n  1. Open: https://portal.nousresearch.com/device
  *  a password, and Funnel that may still need allowing on the tailnet. */
 function asAgent(m, { sudo = false, funnelBlocked = false } = {}) {
   const spawned = [], live = new Set()
-  const run = m.deps.run
+  const run = m.deps.run, baseSpawn = m.deps.spawnDetached, baseAlive = m.deps.alive
   m.deps.agent = true
-  m.deps.spawnDetached = (cmd, args, log) => { spawned.push([cmd, ...args].join(' ')); m.files.set(log, SIGN_IN); live.add(4242); return 4242 }
-  m.deps.alive = (pid) => live.has(pid)
+  m.deps.spawnDetached = (cmd, args, log, opts) => {
+    if (cmd.endsWith('hermes') && args[0] === 'auth') {
+      spawned.push([cmd, ...args].join(' ')); m.files.set(log, SIGN_IN); live.add(4242); return 4242
+    }
+    if (baseSpawn) return baseSpawn(cmd, args, log, opts)
+    spawned.push([cmd, ...args].join(' ')); m.files.set(log, SIGN_IN); live.add(4242); return 4242
+  }
+  m.deps.alive = (pid) => live.has(pid) || Boolean(baseAlive?.(pid))
   m.deps.run = (cmd, args, opts = {}) => {
     if (cmd === 'sudo' && args[0] === '-n') {
       m.ran.push(['sudo', ...args].join(' '))
@@ -847,4 +917,154 @@ test('the tool finds the theme shipped with it (connect/hermes-hq-theme.js, or d
   const shipped = ['../hermes-hq-theme.js', '../../desktop-plugin/hermes-hq-theme/plugin.js'].map((rel) => fileURLToPath(new URL(rel, import.meta.url))).find((p) => fs.existsSync(p))
   assert.equal(written.get('/Users/x/.hermes/desktop-plugins/hermes-hq-theme/plugin.js'), fs.readFileSync(shipped, 'utf8'))
   assert.match(written.get('/Users/x/.hermes/desktop-plugins/hermes-hq-theme/plugin.js'), /area: 'themes'/)
+})
+
+// ---- Linux containers without systemd: plain detached background processes + userspace Tailscale --------------------
+
+test('container without systemd (--agent --private, root, no Tailscale): runs Hermes, userspace Tailscale and gatekeeper as background processes', async () => {
+  const m = asAgent(linux({ systemd: false, systemdBooted: false, uid: 0, running: false, tailscale: 'none' }), { sudo: true })
+  // First run: installs userspace Tailscale (never tailscale.com/install.sh even as root) and asks the person to sign in.
+  const step = await nextStep(setup(m.deps, { reach: 'private' }))
+  assert.equal(step.forWhom, 'person')
+  assert.match(step.message, /Sign in to Tailscale.*https:\/\/login\.tailscale\.com\/a\/own123/)
+  assert.match(step.message, /Use the same Tailscale account as on your phone/)
+  assert.ok(!m.ran.some((c) => /install\.sh|loginctl|systemctl --user (enable|restart|daemon-reload)/.test(c)), 'no systemd, no loginctl, no install.sh')
+  assert.ok(m.files.has(`${JOBS}/hermes.json`) && m.files.has(`${JOBS}/hermes.pid`))
+  assert.ok(m.files.has(`${JOBS}/tailscale.json`) && m.files.has(`${JOBS}/tailscale.pid`))
+  // Signed in to Tailscale: second run registers, restarts background Hermes for Nous sign-in, starts gatekeeper, turns on Serve.
+  m.own.signedIn = true
+  const result = await setup(m.deps, { reach: 'private' })
+  assert.equal(result.url, 'https://hermes-box.tail1.ts.net')
+  assert.equal(result.private, true)
+  assert.ok(m.files.has(`${JOBS}/edge.json`) && m.files.has(`${JOBS}/edge.pid`))
+  assert.ok(m.ran.includes(`${OWN_TS}/tailscale serve --bg --https=443 http://127.0.0.1:9139`))
+  assert.ok(!m.ran.some((c) => /funnel --bg/.test(c)), 'private never touches Funnel')
+  const edgeProc = [...m.procs.values()].find((p) => p.kind === 'edge')
+  assert.equal(edgeProc.logFile, `${LHOME}/.config/hermes-hq-edge/edge.out`)
+  assert.equal(edgeProc.opts.errFile, `${LHOME}/.config/hermes-hq-edge/edge.log`)
+  assert.equal(edgeProc.opts.append, true)
+  const out = m.logs.join('\n')
+  assert.match(out, /No systemd on this computer: running as plain background processes instead/)
+  assert.match(out, /DONE\. Hermes HQ can reach this computer at: https:\/\/hermes-box\.tail1\.ts\.net/)
+  assert.match(out, /Tailscale must be connected on their phone/)
+  assert.match(out, /run this setup command again if it restarts/)
+  // Running again is a no-op: no processes spawned or killed.
+  const beforeRan = m.ran.length, beforeKilled = m.killed.length
+  const again = await setup(m.deps)
+  assert.equal(again.private, true)
+  assert.deepEqual(m.ran.slice(beforeRan).filter((c) => /spawn|register|serve --bg|funnel --bg/.test(c)), [])
+  assert.equal(m.killed.length, beforeKilled)
+  // status sees gatekeeper, private address and background Hermes.
+  const st = await status(m.deps)
+  assert.deepEqual(st, { gatekeeper: true, url: 'https://hermes-box.tail1.ts.net', private: true, background: true })
+  // off closes Serve and stops all three background processes.
+  await off(m.deps)
+  assert.ok(m.ran.includes(`${OWN_TS}/tailscale serve --https=443 off`))
+  assert.equal(m.procs.size, 0)
+  assert.equal(m.files.has(`${JOBS}/edge.json`), false)
+  assert.equal(m.files.has(`${JOBS}/hermes.json`), false)
+  assert.equal(m.files.has(`${JOBS}/tailscale.json`), false)
+})
+
+test('container without systemd where system tailscale CLI exists but tailscaled is not running falls back to userspace Tailscale', async () => {
+  const m = asAgent(linux({ systemd: false, systemdBooted: false, running: false, tailscale: 'stopped-daemon' }))
+  const step = await nextStep(setup(m.deps, { reach: 'private' }))
+  assert.equal(step.forWhom, 'person')
+  assert.match(step.message, /https:\/\/login\.tailscale\.com\/a\/own123/)
+  m.own.signedIn = true
+  const result = await setup(m.deps, { reach: 'private' })
+  assert.equal(result.url, 'https://hermes-box.tail1.ts.net')
+  assert.ok(m.ran.includes(`${OWN_TS}/tailscale serve --bg --https=443 http://127.0.0.1:9139`))
+})
+
+test('container without systemd where system tailscaled is already running uses it without downloading its own', async () => {
+  const m = linux({ systemd: false, systemdBooted: false, running: false, tailscale: 'system', operator: true })
+  const result = await setup(m.deps, { reach: 'private' })
+  assert.equal(result.url, 'https://hermes-box.tail1.ts.net')
+  assert.ok(!m.ran.some((c) => c.startsWith('curl ')), 'no Tailscale download')
+  assert.ok(m.ran.includes('/usr/bin/tailscale serve --bg --https=443 http://127.0.0.1:9139'))
+})
+
+test('container without systemd: a reused PID from before a restart is never reported running or signalled', async () => {
+  const m = linux({ systemd: false, systemdBooted: false, running: false, tailscale: 'system', operator: true })
+  // Simulate a stale edge PID file whose PID now belongs to an unrelated process after container reboot.
+  m.procs.set(9999, { kind: 'unrelated', cmdline: '/usr/bin/sleep 3600' })
+  m.files.set(`${JOBS}/edge.pid`, '9999\n')
+  m.files.set(`${JOBS}/edge.json`, JSON.stringify({ argv: ['/bin/sh', '-c', 'old'] }))
+  assert.equal(backgroundJobs(m.deps).loaded('edge'), false)
+  await setup(m.deps, { reach: 'private' })
+  assert.ok(m.procs.has(9999), 'unrelated process was never killed')
+  assert.ok(!m.killed.some(([pid]) => pid === 9999))
+  assert.equal(backgroundJobs(m.deps).loaded('edge'), true)
+  await off(m.deps)
+  assert.ok(m.procs.has(9999), 'off also never touches unrelated PID')
+})
+
+test('container without systemd: --dry-run does not mention loginctl or auto-start on boot, and spawns nothing', async () => {
+  const m = linux({ systemd: false, systemdBooted: false, running: false, tailscale: 'none' })
+  const result = await setup(m.deps, { dryRun: true })
+  assert.equal(result.dryRun, true)
+  const out = m.logs.join('\n')
+  assert.match(out, /would start Hermes in the background \(hermes serve\)/)
+  assert.doesNotMatch(out, /whenever this computer starts|loginctl|after you log out/)
+  assert.equal(m.procs.size, 0)
+})
+
+test('container without systemd: own Tailscale failure points to tailscale.log, not journalctl', async () => {
+  const m = asAgent(linux({ systemd: false, systemdBooted: false, running: false, tailscale: 'none', tailscaleStarts: false }))
+  await assert.rejects(setup(m.deps), (error) => !(error instanceof NextStep) && /tailscale\.log/.test(error.message) && !/journalctl/.test(error.message))
+})
+
+test('--no-systemd works on a systemd host even when systemctl --user is unreachable, and status/off from a systemd session still clean it up', async () => {
+  const m = linux({ systemd: false, systemdBooted: true, running: false, operator: true })
+  const result = await setup(m.deps, { reach: 'private', noSystemd: true })
+  assert.equal(result.url, 'https://hermes-box.tail1.ts.net')
+  assert.ok(m.files.has(`${JOBS}/edge.pid`))
+  assert.match(m.logs.join('\n'), /Running as plain background processes \(--no-systemd\)/)
+  // Later, from a normal SSH session where systemd IS available, status and off still see and stop the background jobs.
+  const runNoSystemd = m.deps.run
+  m.deps.run = (cmd, args, opts) => {
+    if (cmd === 'systemctl' && args[1] === 'show-environment') return { status: 0, stdout: '' }
+    if (cmd === 'systemctl' && args[1] === 'is-active') return { status: 3, stdout: '' }
+    if (cmd === 'systemctl') return { status: 0, stdout: '' }
+    return runNoSystemd(cmd, args, opts)
+  }
+  assert.equal((await status(m.deps)).gatekeeper, true)
+  assert.equal((await status(m.deps)).background, true)
+  await off(m.deps)
+  assert.equal(m.procs.size, 0)
+  assert.equal(m.files.has(`${JOBS}/edge.pid`), false)
+})
+
+test('backgroundJobs (live OS process): spawns detached, verifies command line, writes separate out/err logs, and stops cleanly', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-hq-bg-'))
+  try {
+    const deps = { ...systemDeps(), home: tmp, platform: 'linux' }
+    const jobs = backgroundJobs(deps)
+    const outLog = path.join(tmp, 'edge.out')
+    const errLog = path.join(tmp, 'edge.log')
+    const spec = {
+      argv: [process.execPath, '-e', 'console.log("out-ok"); console.error("err-ok"); setInterval(() => {}, 1000)', 'hermes-hq-edge.mjs'],
+      out: outLog,
+      err: errLog,
+    }
+    deps.write(jobs.file('edge'), jobs.text('edge', spec), 0o644)
+    const failed = await jobs.start('edge')
+    assert.equal(failed, null)
+    const pid = Number(fs.readFileSync(path.join(tmp, '.config/hermes-hq-edge/jobs/edge.pid'), 'utf8').trim())
+    assert.ok(pid > 0)
+    assert.equal(jobs.loaded('edge'), true)
+    // Wait briefly for the child to flush its first lines.
+    for (let i = 0; i < 30 && (!fs.readFileSync(outLog, 'utf8').includes('out-ok') || !fs.readFileSync(errLog, 'utf8').includes('err-ok')); i++) {
+      await deps.sleep(50)
+    }
+    assert.match(fs.readFileSync(outLog, 'utf8'), /out-ok/)
+    assert.match(fs.readFileSync(errLog, 'utf8'), /err-ok/)
+    await jobs.remove('edge')
+    assert.equal(jobs.loaded('edge'), false)
+    assert.equal(deps.alive(pid), false)
+    assert.equal(fs.existsSync(jobs.file('edge')), false)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })

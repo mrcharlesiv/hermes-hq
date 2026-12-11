@@ -110,26 +110,36 @@ would change without changing anything, use `sh -s -- --dry-run`.
 - **Smaller on cellular.** The gatekeeper compresses Hermes's answers (JSON and text) for Hermes HQ, which asks for
   that itself. Live streams, pictures and audio pass through as Hermes sends them.
 
-Requirements: a Mac, or Linux with systemd, with Hermes installed; a free Nous account; and a free Tailscale account
-for that computer. Your phone needs only Hermes HQ (and Tailscale too, with `--private`).
+Requirements: a Mac, or Linux (with systemd, or in a container without systemd), with Hermes installed; a free Nous
+account; and a free Tailscale account for that computer. Your phone needs only Hermes HQ (and Tailscale too, with
+`--private`).
+
+## Running in a container without systemd
+
+On Linux without systemd (such as a Docker or cloud container), setup automatically runs Hermes (if not already
+running), the gatekeeper, and userspace Tailscale as plain detached background processes tracked in
+`~/.config/hermes-hq-edge/jobs/` (you can also opt in with `--no-systemd`). Because there is no init manager to
+restart them, run the setup command again if the container restarts; `status` and `off` work the same way.
 
 ## Files
 
 - `connect.sh` downloads `connect/` into `~/.config/hermes-hq-edge/connect` and runs it with Node (the Node that
   Hermes includes works).
 - `connect/hermes-hq-connect.mjs` is the setup command: `setup` (the default), `status`, `off`, `--dry-run`,
-  `--private`, `--public`.
-- `connect/hermes-hq-edge.mjs` is the gatekeeper. It runs as the `com.hermes-hq.edge` LaunchAgent on a Mac, or the
-  `hermes-hq-edge.service` systemd user service on Linux, and listens only on this computer. (Mac setups from before
-  the rename used `com.dispatch.edge` and `~/.config/dispatch-edge`; setup moves them over and leaves the old folder
-  in place.)
-- If no Hermes backend is running, setup starts `hermes serve` as the `com.hermes-hq.hermes` LaunchAgent, or the
-  `hermes-hq-hermes.service` user service on Linux: Hermes's own command and arguments, so `hermes update` restarts
-  it. Its log is `~/.config/hermes-hq-edge/hermes.log`. Setup asks Hermes where its own folder is (`hermes config
-  path`: a profile's, `HERMES_HOME`, or `~/.hermes`) and reads Hermes's Nous sign-in there.
-- On Linux without Tailscale and without admin rights, setup installs Tailscale's own build for your account alone in
-  `~/.config/hermes-hq-edge/tailscale` (checked against Tailscale's published checksum) and runs it as the
-  `hermes-hq-tailscale.service` user service, with userspace networking: no root, no password. `off` stops it.
+  `--private`, `--public`, `--no-systemd`.
+- `connect/hermes-hq-edge.mjs` is the gatekeeper. It runs as the `com.hermes-hq.edge` LaunchAgent on a Mac, the
+  `hermes-hq-edge.service` systemd user service on Linux, or a detached background process on Linux without systemd,
+  and listens only on this computer. (Mac setups from before the rename used `com.dispatch.edge` and
+  `~/.config/dispatch-edge`; setup moves them over and leaves the old folder in place.)
+- If no Hermes backend is running, setup starts `hermes serve` as the `com.hermes-hq.hermes` LaunchAgent, the
+  `hermes-hq-hermes.service` user service on Linux, or a detached background process when systemd is absent: Hermes's
+  own command and arguments, so `hermes update` restarts it. Its log is `~/.config/hermes-hq-edge/hermes.log`. Setup
+  asks Hermes where its own folder is (`hermes config path`: a profile's, `HERMES_HOME`, or `~/.hermes`) and reads
+  Hermes's Nous sign-in there.
+- On Linux without Tailscale and without admin rights (or without systemd), setup installs Tailscale's own build for
+  your account alone in `~/.config/hermes-hq-edge/tailscale` (checked against Tailscale's published checksum) and runs
+  it as `hermes-hq-tailscale.service` (or a detached background process without systemd), with userspace networking:
+  no root, no `/dev/net/tun`, no password. `off` stops it.
 - `connect/qr.mjs` draws the QR code in the terminal.
 - `connect/test/` holds the tests: `node --test connect/test/*.test.mjs`.
 

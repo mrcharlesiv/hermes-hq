@@ -4,9 +4,9 @@
 // what's missing:
 //
 //   1. Hermes is installed, and a backend (hermes serve / hermes dashboard) answers. With none running, it starts
-//      `hermes serve` in the background: a LaunchAgent on a Mac, a systemd user service on Linux, both run the way
-//      Hermes's own updater knows how to restart. The Hermes HQ theme (the phone's look) is added to desktop Hermes
-//      on the way: one more choice under Settings › Appearance › Theme, never switched on for the person.
+//      `hermes serve` in the background: a LaunchAgent on a Mac, a systemd user service on Linux, or a plain detached
+//      background process on Linux without systemd (e.g. a container). The Hermes HQ theme (the phone's look) is added
+//      to desktop Hermes on the way: one more choice under Settings › Appearance › Theme, never switched on for the person.
 //   2. Hermes is signed in to Nous on this computer (if not, it starts the Nous sign-in). Hermes says where its folder
 //      is (a profile's, HERMES_HOME, or ~/.hermes): its sign-in and settings are read there.
 //   3. Tailscale is on this computer, signed in, with HTTPS names and Funnel allowed (it says what to do if not). On
@@ -25,15 +25,16 @@
 //   node hermes-hq-connect.mjs            set up (or repair) everything; safe to run again
 //   node hermes-hq-connect.mjs --dry-run  say what would change, change nothing
 //   node hermes-hq-connect.mjs --private  the same, but the address is only on your Tailscale network, not public
-//   node hermes-hq-connect.mjs --public   switch a --private setup back to the public address
-//   node hermes-hq-connect.mjs status     what's set up
-//   node hermes-hq-connect.mjs off        turn the public address and the gatekeeper off
-//   ... --agent                           for Hermes itself to run (and any run without a terminal): it never waits on a
-//                                         prompt; a step that needs the person prints NEXT STEP (exit 3) with exactly
-//                                         what to relay, and the agent runs it again once that's done, until DONE
+//   node hermes-hq-connect.mjs --public      switch a --private setup back to the public address
+//   node hermes-hq-connect.mjs --no-systemd  use plain background processes on Linux instead of systemd user services
+//   node hermes-hq-connect.mjs status        what's set up
+//   node hermes-hq-connect.mjs off           turn the public address and the gatekeeper off
+//   ... --agent                              for Hermes itself to run (and any run without a terminal): it never waits on a
+//                                            prompt; a step that needs the person prints NEXT STEP (exit 3) with exactly
+//                                            what to relay, and the agent runs it again once that's done, until DONE
 //
-// No dependencies (node >= 20; macOS, or Linux with systemd). Never prints a token: it reads only the Nous account id
-// from Hermes's login.
+// No dependencies (node >= 20; macOS, or Linux — with or without systemd). Never prints a token: it reads only the Nous
+// account id from Hermes's login.
 
 import fs from 'node:fs'
 import os from 'node:os'
@@ -88,16 +89,31 @@ export function systemDeps() {
     log: (line = '') => process.stdout.write(line + '\n'),
     // Hermes running this from its terminal tool has no terminal to prompt in (connect.sh hands one over when there is).
     agent: process.argv.includes('--agent') || !process.stdin.isTTY,
-    /** A process that outlives this run (the Nous sign-in waiting for its code), its output to `logFile`. */
-    spawnDetached: (cmd, args, logFile) => {
+    /** A process that outlives this run (the Nous sign-in waiting for its code, or a background job without systemd). */
+    spawnDetached: (cmd, args, logFile, opts = {}) => {
+      const flag = opts.append ? 'a' : 'w'
+      const errFile = opts.errFile || logFile
       fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 })
-      const out = fs.openSync(logFile, 'w', 0o600)
-      // Python block-buffers a file: unbuffered, the link and code are in the log as soon as they're printed.
-      const child = spawn(cmd, args, { detached: true, stdio: ['ignore', out, out], env: { ...process.env, PYTHONUNBUFFERED: '1' } })
-      child.unref()
-      return child.pid
+      if (errFile !== logFile) fs.mkdirSync(path.dirname(errFile), { recursive: true, mode: 0o700 })
+      const out = fs.openSync(logFile, flag, 0o600)
+      const err = errFile === logFile ? out : fs.openSync(errFile, flag, 0o600)
+      try {
+        // Python block-buffers a file: unbuffered, the link and code are in the log as soon as they're printed.
+        const child = spawn(cmd, args, {
+          detached: true,
+          stdio: ['ignore', out, err],
+          env: { ...process.env, ...(opts.env ?? {}), PYTHONUNBUFFERED: '1' },
+        })
+        child.on('error', () => {})
+        child.unref()
+        return child.pid ?? 0
+      } finally {
+        fs.closeSync(out)
+        if (err !== out) fs.closeSync(err)
+      }
     },
     alive: (pid) => { try { process.kill(pid, 0); return true } catch { return false } },
+    kill: (pid, signal = 'SIGTERM') => { try { process.kill(pid, signal); return true } catch { return false } },
   }
 }
 
@@ -193,17 +209,21 @@ export function hermesBackends(deps) {
   return found
 }
 
-// ---- background jobs: LaunchAgents on a Mac, systemd user services on Linux ---------------------------------------
+// ---- background jobs: LaunchAgents on a Mac, systemd user services on Linux (or plain processes without systemd) ---
 
 const xml = (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;')
 /** One ExecStart word: quoted, with systemd's own `$` (variables) and `%` (specifiers) doubled so they pass through. */
 const unitWord = (text) => '"' + String(text).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '$$$$').replace(/%/g, '%%') + '"'
+const systemdAvailable = (deps) => deps.platform === 'linux' && deps.run('systemctl', ['--user', 'show-environment']).status === 0
+/** Whether Linux booted with systemd as PID 1 (`sd_booted()`): false in containers without systemd. */
+const systemdBooted = (deps) => deps.platform === 'linux' && deps.exists('/run/systemd/system')
 
 /** A job is {argv, env?, out, err}: the gatekeeper's, or Hermes's when this setup started it. `start` (re)loads the
  *  job file already written and says why it failed, or returns null; `backendJob` finds whatever keeps a Hermes backend
  *  on `address` running (this setup's or the person's own), so it can be restarted. */
-export function jobManager(deps) {
-  return deps.platform === 'linux' ? systemdJobs(deps) : launchdJobs(deps)
+export function jobManager(deps, { noSystemd = false } = {}) {
+  if (deps.platform !== 'linux') return launchdJobs(deps)
+  return !noSystemd && systemdAvailable(deps) ? systemdJobs(deps) : backgroundJobs(deps)
 }
 
 function launchdJobs(deps) {
@@ -211,7 +231,10 @@ function launchdJobs(deps) {
   const dir = path.join(deps.home, 'Library/LaunchAgents'), file = (job) => path.join(dir, labels[job] + '.plist')
   const loaded = (label) => deps.run('/bin/launchctl', ['print', `${domain}/${label}`]).status === 0
   return {
+    kind: 'launchd',
+    systemd: false,
     file,
+    logHint: (job) => path.join(edgePaths(deps).dir, `${job}.log`),
     text: (job, spec) => `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -259,7 +282,10 @@ function systemdJobs(deps) {
   const titles = { edge: 'Hermes HQ gatekeeper (only your Nous account gets in)', hermes: 'Hermes for Hermes HQ (hermes serve)',
     tailscale: 'Tailscale for Hermes HQ (this account\'s own, no admin rights)' }
   return {
+    kind: 'systemd',
+    systemd: true,
     file,
+    logHint: (job) => `journalctl --user -u ${units[job].replace(/\.service$/, '')}`,
     text: (job, spec) => `[Unit]
 Description=${titles[job]}
 
@@ -296,9 +322,95 @@ WantedBy=default.target
   }
 }
 
-/** Linux: user services stop at logout unless lingering is on; it takes a password (sudo) on most systems. */
-function keepRunningAfterLogout(deps, say, dryRun) {
-  if (deps.platform !== 'linux') return
+/** Plain detached background processes for Linux without systemd (Docker containers, or --no-systemd). Each job keeps
+ *  its spec and PID under ~/.config/hermes-hq-edge/jobs/ and checks the process command line before signalling or
+ *  reporting it running, so a reused PID after a container restart is never mistaken for a live service. */
+export function backgroundJobs(deps) {
+  const dir = path.join(edgePaths(deps).dir, 'jobs')
+  const file = (job) => path.join(dir, `${job}.json`)
+  const pidFile = (job) => path.join(dir, `${job}.pid`)
+  const defaultLog = (job) => path.join(edgePaths(deps).dir, `${job}.log`)
+  const readPid = (job) => {
+    try { const n = Number(deps.read(pidFile(job)).trim()); return Number.isInteger(n) && n > 0 ? n : 0 } catch { return 0 }
+  }
+  const cmdline = (pid) => {
+    try { const raw = deps.read(`/proc/${pid}/cmdline`); if (raw) return raw.replace(/\0+/g, ' ').trim() } catch {}
+    const r = deps.run('/bin/ps', ['-p', String(pid), '-o', 'args='])
+    return r.status === 0 ? r.stdout.trim() : ''
+  }
+  const matchesJob = (job, line) => {
+    if (!line) return false
+    if (job === 'edge') return line.includes('hermes-hq-edge.mjs')
+    if (job === 'hermes') {
+      const clean = line.replace(/[',\[\]"]/g, ' ')
+      return /(^|\/)hermes(\s|$)/.test(clean) && /\s(serve|dashboard)(\s|$)/.test(clean)
+    }
+    if (job === 'tailscale') return line.includes('tailscaled') && line.includes(ownTailscalePaths(deps).socket)
+    return false
+  }
+  const livePid = (job) => {
+    const pid = readPid(job)
+    if (!pid || !deps.alive?.(pid)) return 0
+    return matchesJob(job, cmdline(pid)) ? pid : 0
+  }
+  const stop = async (job) => {
+    const pid = livePid(job)
+    if (pid) {
+      deps.kill?.(pid, 'SIGTERM')
+      for (let i = 0; i < 50 && deps.alive?.(pid); i++) await deps.sleep(100)
+      if (deps.alive?.(pid)) {
+        deps.kill?.(pid, 'SIGKILL')
+        for (let i = 0; i < 10 && deps.alive?.(pid); i++) await deps.sleep(100)
+      }
+    }
+    deps.remove(pidFile(job))
+  }
+  const start = async (job) => {
+    let spec
+    try { spec = JSON.parse(deps.read(file(job))) } catch { return 'missing job spec' }
+    if (!Array.isArray(spec?.argv) || !spec.argv.length) return 'invalid job spec'
+    await stop(job)
+    const out = spec.out ?? defaultLog(job)
+    const err = spec.err ?? out
+    const append = Boolean(spec.out || spec.err)
+    let pid = 0
+    try {
+      pid = deps.spawnDetached(spec.argv[0], spec.argv.slice(1), out, { errFile: err, env: spec.env, append })
+    } catch (error) {
+      return error?.message || 'failed to start background process'
+    }
+    if (!pid) return 'failed to start background process'
+    deps.write(pidFile(job), `${pid}\n`)
+    return null
+  }
+  return {
+    kind: 'background',
+    systemd: false,
+    file,
+    logHint: (job) => defaultLog(job),
+    text: (_job, spec) => JSON.stringify(spec, null, 2) + '\n',
+    loaded: (job) => livePid(job) > 0,
+    start,
+    restart: async (job) => ({ status: (await start(job)) === null ? 0 : 1 }),
+    async remove(job) {
+      await stop(job)
+      deps.remove(file(job))
+    },
+    backendJob(address) {
+      if (!livePid('hermes')) return null
+      let spec
+      try { spec = JSON.parse(deps.read(file('hermes'))) } catch { return null }
+      const argv = Array.isArray(spec?.argv) ? spec.argv : []
+      const port = Number(/--port[ =]+(\d+)/.exec(argv.join(' '))?.[1] ?? 9119)
+      if (port !== Number(address.split(':').pop())) return null
+      return { name: 'hermes (background)', restart: async () => (await start('hermes')) === null }
+    },
+  }
+}
+
+/** Linux (systemd): user services stop at logout unless lingering is on; it takes a password (sudo) on most systems. */
+function keepRunningAfterLogout(deps, jobs, say, dryRun) {
+  if (deps.platform !== 'linux' || !jobs.systemd) return
   if (deps.run('loginctl', ['show-user', deps.user, '--property=Linger', '--value']).stdout.trim() === 'yes') return
   if (dryRun) { say(`  • would let your services keep running after you log out (loginctl enable-linger ${deps.user})`); return }
   if (deps.run('loginctl', ['enable-linger', deps.user]).status === 0) return
@@ -347,7 +459,7 @@ function ownTailscaleJob(deps) {
 const TAILSCALE_ARCH = { x64: 'amd64', arm64: 'arm64', arm: 'arm', ia32: '386', riscv64: 'riscv64' }
 
 /** Installs (once, checked against Tailscale's checksum) and starts this account's own Tailscale; returns its CLI. */
-async function ownTailscale(deps, jobs, say, todo) {
+async function ownTailscale(deps, jobs, say, todo, { stopAlternate } = {}) {
   const t = ownTailscalePaths(deps)
   if (!deps.exists(path.join(t.bin, 'tailscaled'))) {
     const arch = TAILSCALE_ARCH[deps.arch]
@@ -368,16 +480,18 @@ async function ownTailscale(deps, jobs, say, todo) {
   const text = jobs.text('tailscale', ownTailscaleJob(deps))
   const same = (() => { try { return deps.read(jobs.file('tailscale')) === text } catch { return false } })()
   if (same && jobs.loaded('tailscale')) return t.cli
-  keepRunningAfterLogout(deps, say, false)
+  keepRunningAfterLogout(deps, jobs, say, false)
+  if (stopAlternate) await stopAlternate('tailscale')
   deps.write(jobs.file('tailscale'), text, 0o644)
-  const failed = jobs.start('tailscale')
+  const failed = await jobs.start('tailscale')
   if (failed) throw new Stop('Tailscale didn\'t start: ' + relayable(failed))
   // Ready once it answers on its own socket.
   for (let i = 0; i < 20; i++) {
     try { if ('BackendState' in JSON.parse(deps.run(t.cli, ['status', '--json'], { timeoutMs: 15_000 }).stdout)) return t.cli } catch {}
+    if (i > 0 && jobs.kind === 'background' && !jobs.loaded('tailscale')) break
     await deps.sleep(1000)
   }
-  throw new Stop('Tailscale didn\'t start on this computer. Its messages: journalctl --user -u hermes-hq-tailscale. Then run this again.')
+  throw new Stop(`Tailscale didn't start on this computer. Its messages: ${jobs.logHint('tailscale')}. Then run this again.`)
 }
 
 /** Tailscale's sign-in link while it waits for one: `tailscale up` asks for it, or says the one already waiting. */
@@ -401,6 +515,7 @@ export function tailscaleState(deps, cli) {
   let serveJson = {}, serveRead = serve.status === 0
   try { serveJson = JSON.parse(serve.stdout || '{}') } catch { serveRead = false }
   return {
+    daemonRunning: Boolean(json && 'BackendState' in json),
     running: json?.BackendState === 'Running',
     dnsName: String(self.DNSName ?? '').replace(/\.$/, ''),
     httpsNames: (json?.CertDomains ?? []).length > 0,
@@ -516,20 +631,27 @@ function nousSignInForAgent(deps, hermes) {
 
 
 /** `reach`: 'private' (only on the tailnet), 'public' (Funnel), or undefined to keep what this computer was set up with
- *  (public the first time). */
-export async function setup(deps, { dryRun = false, reach } = {}) {
+ *  (public the first time). `noSystemd`: use plain background processes on Linux even when systemd is present. */
+export async function setup(deps, { dryRun = false, reach, noSystemd = false } = {}) {
   const say = (line) => deps.log(line)
   const done = (line) => say('  ✓ ' + line)
   const todo = (line) => say((dryRun ? '  • would ' : '  → ') + line)
   const mac = (deps.platform ?? 'darwin') === 'darwin', linux = deps.platform === 'linux'
-  // Windows (outside WSL) has neither LaunchAgents nor systemd: Hermes HQ's Windows steps use Tailscale on the phone.
+  // Windows (outside WSL) has neither LaunchAgents nor Linux background jobs: Hermes HQ's Windows steps use Tailscale on the phone.
   if (!mac && !linux) throw new Stop('This setup runs on a Mac or on Linux. For Hermes on Windows, follow Hermes HQ\'s steps for Windows instead: in Hermes HQ, tap Get Started, then Set It Up Myself, then On Windows.')
   const computer = mac ? 'this Mac' : 'this computer'
-  const jobs = jobManager(deps)
-  // systemd user services keep Hermes and the gatekeeper running; a session without them (su, some containers) can't.
-  if (linux && deps.run('systemctl', ['--user', 'show-environment']).status !== 0) {
-    throw new Stop('This setup keeps Hermes and its gatekeeper running with systemd user services, which this session can\'t reach. Log in to this computer directly or over SSH (not with su or sudo), then run this again.')
+  const hasSystemd = linux && systemdAvailable(deps)
+  const jobs = jobManager(deps, { noSystemd })
+  // On a systemd Linux host where the user bus is unreachable (e.g. su/sudo), stop so the person logs in directly for
+  // real persistence — unless they explicitly pass --no-systemd. On Linux without systemd at all (Docker containers),
+  // plain background processes are used automatically.
+  if (linux && jobs.kind === 'background' && !noSystemd && systemdBooted(deps)) {
+    throw new Stop('This setup keeps Hermes and its gatekeeper running with systemd user services, which this session can\'t reach. Log in to this computer directly or over SSH (not with su or sudo), then run this again. Or pass --no-systemd to run them as plain background processes instead.')
   }
+  const alternateJobs = linux
+    ? (jobs.kind === 'systemd' ? backgroundJobs(deps) : (hasSystemd ? systemdJobs(deps) : null))
+    : null
+  const stopAlternate = async (name) => { if (alternateJobs?.loaded(name)) await alternateJobs.remove(name) }
   const agent = Boolean(deps.agent) && !dryRun
   const existing = readEdgeConfig(deps)
   const tailnetOnly = (reach ?? existing?.reach) === 'private'
@@ -539,6 +661,11 @@ export async function setup(deps, { dryRun = false, reach } = {}) {
   say(tailnetOnly
     ? `It may need two free sign-ins: Nous, so only you get in, and Tailscale, with the same account as your phone. The address stays off the internet: only your own Tailscale devices can reach it.\n`
     : `It may need two free sign-ins: Nous, so only you get in, and Tailscale, which gives ${computer} an address your phone can reach from anywhere (only ${computer} needs Tailscale, not your phone).\n`)
+  if (jobs.kind === 'background') {
+    say(noSystemd && systemdBooted(deps)
+      ? '  ! Running as plain background processes (--no-systemd). They won\'t start automatically on reboot.'
+      : '  ! No systemd on this computer: running as plain background processes instead. They won\'t start automatically after a restart — run this command again if it restarts.')
+  }
 
   // 1. Hermes and its backend: started in the background if none is running.
   const hermes = findHermes(deps)
@@ -557,36 +684,52 @@ export async function setup(deps, { dryRun = false, reach } = {}) {
   let backend = await findBackend()
   // A background Hermes this setup started before it asked Hermes for its folder runs with the default one, not this
   // Hermes's: started again with it.
+  const hasHermesHome = (text, dir) => text.includes(`HERMES_HOME=${dir}"`)
+    || text.includes(`<key>HERMES_HOME</key><string>${xml(dir)}</string>`)
+    || (() => { try { return JSON.parse(text)?.env?.HERMES_HOME === dir } catch { return false } })()
   const ownJob = (() => { try { return jobs.loaded('hermes') ? deps.read(jobs.file('hermes')) : null } catch { return null } })()
-  if (backend && ownJob !== null && !ownJob.includes(`HERMES_HOME=${home}"`) && !ownJob.includes(`<key>HERMES_HOME</key><string>${xml(home)}</string>`)) {
+  if (backend && ownJob !== null && !hasHermesHome(ownJob, home)) {
     if (dryRun) todo(`start Hermes in the background again with its own folder (open chats pause for a few seconds)`)
     else {
       todo('Starting Hermes in the background again with its own folder (open chats pause for a few seconds)')
       deps.write(jobs.file('hermes'), jobs.text('hermes', hermesJob(deps, hermes, home)), 0o644)
-      const failed = jobs.start('hermes')
+      const failed = await jobs.start('hermes')
       backend = null
-      for (let i = 0; i < 60 && !backend && !failed; i++) { await deps.sleep(2000); backend = await findBackend() }
+      for (let i = 0; i < 60 && !backend && !failed; i++) {
+        await deps.sleep(2000)
+        backend = await findBackend()
+        if (!backend && jobs.kind === 'background' && !jobs.loaded('hermes')) break
+      }
       if (!backend) throw new Stop(`Hermes didn't come back in the background${failed ? ': ' + relayable(failed) : ''}. Its log is hermes.log in ~/.config/hermes-hq-edge. Run this again.`)
     }
   }
   const running = Boolean(backend)
   // A dry run carries on as if Hermes were started at its default address.
   if (!backend && dryRun) {
-    todo(`start Hermes in the background (hermes serve), and again whenever ${mac ? 'you log in' : 'this computer starts'}`)
-    keepRunningAfterLogout(deps, say, dryRun)
+    todo(jobs.kind === 'background'
+      ? 'start Hermes in the background (hermes serve)'
+      : `start Hermes in the background (hermes serve), and again whenever ${mac ? 'you log in' : 'this computer starts'}`)
+    keepRunningAfterLogout(deps, jobs, say, dryRun)
     backend = '127.0.0.1:9119'
   } else if (!backend) {
-    todo(`Starting Hermes in the background, so your phone can reach it any time (it starts again when ${mac ? 'you log in' : 'this computer starts'})`)
-    keepRunningAfterLogout(deps, say, dryRun)
+    todo(jobs.kind === 'background'
+      ? 'Starting Hermes in the background (hermes serve)'
+      : `Starting Hermes in the background, so your phone can reach it any time (it starts again when ${mac ? 'you log in' : 'this computer starts'})`)
+    keepRunningAfterLogout(deps, jobs, say, dryRun)
+    await stopAlternate('hermes')
     deps.write(jobs.file('hermes'), jobs.text('hermes', hermesJob(deps, hermes, home)), 0o644)
-    const failed = jobs.start('hermes')
+    const failed = await jobs.start('hermes')
     const yourself = `Start it yourself with "hermes serve" in another ${mac ? 'Terminal window' : 'terminal'}, leave it open, then run this again.`
-    if (failed) { jobs.remove('hermes'); throw new Stop(`Hermes didn't start in the background: ${failed}. ${yourself}`) }
+    if (failed) { await jobs.remove('hermes'); throw new Stop(`Hermes didn't start in the background: ${failed}. ${yourself}`) }
     // A first start can take a while (Hermes loads its tools); the log says why if it never answers.
-    for (let i = 0; i < 60 && !backend; i++) { await deps.sleep(2000); backend = await findBackend() }
+    for (let i = 0; i < 60 && !backend; i++) {
+      await deps.sleep(2000)
+      backend = await findBackend()
+      if (!backend && jobs.kind === 'background' && !jobs.loaded('hermes')) break
+    }
     if (!backend) {
       // Nothing left behind restarting every few seconds (a port taken by something else, say).
-      jobs.remove('hermes')
+      await jobs.remove('hermes')
       throw new Stop(`Hermes didn't start in the background. Its log: ${path.join(edgePaths(deps).dir, 'hermes.log')}. ${yourself}`)
     }
   }
@@ -628,11 +771,12 @@ export async function setup(deps, { dryRun = false, reach } = {}) {
   let cli = findTailscale(deps)
   const ownCli = ownTailscalePaths(deps).cli
   // This account's own Tailscale (set up by an earlier run) is one of this setup's services: kept running.
-  if (cli === ownCli && !dryRun) await ownTailscale(deps, jobs, say, todo)
+  if (cli === ownCli && !dryRun) await ownTailscale(deps, jobs, say, todo, { stopAlternate })
   if (!cli && linux) {
-    // Root, or an agent's sudo that needs no password: the usual install. Anyone else: Tailscale for this account alone,
-    // which needs no password at all.
-    const root = deps.uid === 0 ? [] : agent ? sudoPrefix(deps) : null
+    // Root, or an agent's sudo that needs no password: the usual install (only when systemd can run tailscaled).
+    // Without systemd (containers) or without admin rights: Tailscale for this account alone (userspace networking,
+    // no /dev/net/tun, no password).
+    const root = jobs.systemd ? (deps.uid === 0 ? [] : agent ? sudoPrefix(deps) : null) : null
     if (dryRun) {
       todo(root ? 'install Tailscale on this computer (tailscale.com/install.sh)' : 'install Tailscale for this account only (no password needed)')
       say('\nNothing was changed (dry run). The rest needs Tailscale: run this without --dry-run to carry on.')
@@ -643,13 +787,25 @@ export async function setup(deps, { dryRun = false, reach } = {}) {
       const r = asRoot(deps, root, '/bin/sh', ['-c', 'curl -fsSL https://tailscale.com/install.sh | sh'], { timeoutMs: 10 * 60_000 })
       if (r.status !== 0) throw new Stop('Installing Tailscale didn\'t finish: ' + relayable((r.stderr || r.stdout).trim().split('\n').slice(-3).join(' / ')))
       cli = findTailscale(deps)
-    } else cli = await ownTailscale(deps, jobs, say, todo)
+    } else cli = await ownTailscale(deps, jobs, say, todo, { stopAlternate })
   }
-  const own = cli === ownCli
+  let own = cli === ownCli
   if (!cli && agent && mac) throw new NextStep('person', `Install Tailscale on the Mac running Hermes${notPhone}: https://tailscale.com/download/mac or the Mac App Store. Open it and sign in. ${why('that Mac')}`)
   if (!cli) throw new Stop(mac ? `Install Tailscale on this Mac${notPhone}: https://tailscale.com/download/mac. Open it, sign in, then run this again. ${why('this Mac')}`
     : `Install Tailscale on this computer${notPhone}: curl -fsSL https://tailscale.com/install.sh | sh, then sudo tailscale up and sign in. Then run this again.`)
   let ts = tailscaleState(deps, cli)
+  // In a container without systemd, the system tailscale CLI may be present without a running tailscaled daemon:
+  // fall back to this account's own userspace-networking tailscaled so setup works without /dev/net/tun or systemd.
+  if (linux && !jobs.systemd && !own && !ts.daemonRunning) {
+    if (dryRun) {
+      todo('install Tailscale for this account only (no password needed)')
+      say('\nNothing was changed (dry run). The rest needs Tailscale: run this without --dry-run to carry on.')
+      return { dryRun: true }
+    }
+    cli = await ownTailscale(deps, jobs, say, todo, { stopAlternate })
+    own = true
+    ts = tailscaleState(deps, cli)
+  }
   if (!ts.running && own) {
     // This account's own Tailscale: signing it in takes only its link, opened in any browser.
     if (agent) {
@@ -713,7 +869,7 @@ export async function setup(deps, { dryRun = false, reach } = {}) {
     else if (!job && agent) {
       throw new NextStep('agent', `Restart the Hermes web server on ${backend} (the hermes serve or hermes dashboard process) the same way it was started, so it turns Nous sign-in on. If this chat itself runs inside that process, ask the person to restart it instead.`)
     } else {
-      if (job) { todo('Restarting Hermes (open chats pause for a few seconds)'); job.restart() }
+      if (job) { todo('Restarting Hermes (open chats pause for a few seconds)'); await job.restart() }
       else say('  → Restart Hermes now (stop "hermes dashboard" or "hermes serve" and start it again). Waiting for it…')
       let ok = false
       for (let i = 0; i < (job ? 60 : 300) && !ok; i++) {
@@ -753,29 +909,34 @@ export async function setup(deps, { dryRun = false, reach } = {}) {
     else if (old) {
       retireOld()
       // If the old job was the one holding the port, the new one takes it now.
-      if (old.loaded) jobs.restart('edge')
+      if (old.loaded) await jobs.restart('edge')
     }
     done('The gatekeeper is running (only your Nous account gets in)')
   } else if (dryRun) {
     if (old) todo(`move the gatekeeper over to its Hermes HQ name (${OLD_EDGE_LABEL} → ${EDGE_LABEL}), keeping its allowed Nous accounts`)
     todo(`install the gatekeeper (owner: this computer's Nous account; upstream ${config.upstream})`)
-    keepRunningAfterLogout(deps, say, dryRun)
+    keepRunningAfterLogout(deps, jobs, say, dryRun)
   } else {
     todo(old ? 'Moving the gatekeeper over to its Hermes HQ name (your allowed Nous accounts carry over)' : 'Installing the gatekeeper')
-    keepRunningAfterLogout(deps, say, dryRun)
+    keepRunningAfterLogout(deps, jobs, say, dryRun)
     deps.copy(edgeSource, p.script)
     deps.write(p.config, JSON.stringify(config, null, 2) + '\n')
+    await stopAlternate('edge')
     deps.write(jobs.file('edge'), jobText, 0o644)
     // The old and new jobs listen on the same port, the one Funnel points at: the old one stops just before the new
     // one starts (a second or two), and is started again if the new one doesn't come up.
     if (old?.loaded) deps.run('/bin/launchctl', ['bootout', `gui/${deps.uid}/${OLD_EDGE_LABEL}`])
-    const failed = jobs.start('edge')
-    if (failed) { if (old?.loaded) jobs.remove('edge'); restoreOld(); throw new Stop('The gatekeeper didn\'t start: ' + failed) }
+    const failed = await jobs.start('edge')
+    if (failed) { if (old?.loaded) await jobs.remove('edge'); restoreOld(); throw new Stop('The gatekeeper didn\'t start: ' + failed) }
     let up = false
-    for (let i = 0; i < 15 && !up; i++) { await deps.sleep(1000); up = (await deps.fetchJson(`http://127.0.0.1:${edgePort}/api/status`)).status === 200 }
+    for (let i = 0; i < 15 && !up; i++) {
+      await deps.sleep(1000)
+      up = (await deps.fetchJson(`http://127.0.0.1:${edgePort}/api/status`)).status === 200
+      if (!up && jobs.kind === 'background' && !jobs.loaded('edge')) break
+    }
     if (!up) {
       // With the old one restored, the new job goes entirely: two jobs on one port would fight at the next login.
-      if (old?.loaded) { jobs.remove('edge'); restoreOld() }
+      if (old?.loaded) { await jobs.remove('edge'); restoreOld() }
       throw new Stop(`The gatekeeper didn't answer. Its log: ${p.log}` + (old?.loaded ? ` (the old one, ${OLD_EDGE_LABEL}, is running again)` : ''))
     }
     if (old) { old.loaded = false; retireOld() }
@@ -815,7 +976,8 @@ export async function setup(deps, { dryRun = false, reach } = {}) {
   if (agent) {
     say(`\nDONE. Hermes HQ can reach this computer at: ${url}`)
     say(`Send the person this address and tell them: in Hermes HQ, paste it into Address, then tap Sign in with Nous with the Nous account this computer's Hermes uses. Keep this computer on${mac ? ' and awake' : ''}.`
-      + (tailnetOnly ? ' The address works only on their Tailscale network: Tailscale must be connected on their phone, signed in to the same account.' : ''))
+      + (tailnetOnly ? ' The address works only on their Tailscale network: Tailscale must be connected on their phone, signed in to the same account.' : '')
+      + (jobs.kind === 'background' ? ' Without systemd, these background processes don\'t start automatically after a container restart — run this setup command again if it restarts.' : ''))
     return { url, owner: Boolean(owner), private: tailnetOnly }
   }
   say('\nDone! Now connect your iPhone:')
@@ -825,6 +987,7 @@ export async function setup(deps, { dryRun = false, reach } = {}) {
   say(`\nCan't scan it? In Hermes HQ, tap "I already have an address" (or Add Gateway) and type: ${url}`)
   say(mac ? 'Keep this Mac on and awake: your iPhone can reach Hermes only while it is.' : 'Keep this computer on: your iPhone can reach Hermes only while it is.')
   if (tailnetOnly) say('The address is only on your Tailscale network: leave Tailscale connected on your iPhone, signed in to the same account.')
+  if (jobs.kind === 'background') say('Without systemd, these background processes don\'t start automatically if this container restarts: run this setup command again after a restart.')
   say('To turn it off later: curl -fsSL https://raw.githubusercontent.com/mrcharlesiv/hermes-hq/main/connect.sh | sh -s -- off')
   return { url, owner: Boolean(owner), private: tailnetOnly }
 }
@@ -832,18 +995,20 @@ export async function setup(deps, { dryRun = false, reach } = {}) {
 export async function status(deps) {
   const say = (line) => deps.log(line)
   const jobs = jobManager(deps)
+  const bg = deps.platform === 'linux' && jobs.kind === 'systemd' ? backgroundJobs(deps) : null
   const cfg = readEdgeConfig(deps)
   const cli = findTailscale(deps)
   const ts = cli ? tailscaleState(deps, cli) : null
   const edgePort = cfg?.listen?.port ?? DEFAULT_EDGE_PORT
   const port = ts && cfg ? choosePort(ts, edgePort, { tailnetOnly: true }) : null
-  const loaded = jobs.loaded('edge') || Boolean(oldInstall(deps)?.loaded)
+  const loaded = jobs.loaded('edge') || Boolean(bg?.loaded('edge')) || Boolean(oldInstall(deps)?.loaded)
   const on = Boolean(ts && port && servesEdge(ts, port, edgePort))
   const funnel = on && funnelOn(ts, port)
   say(`Gatekeeper: ${loaded ? 'running' : 'off'}${cfg ? ` (${cfg.owners?.length ?? 0} allowed Nous account${cfg.owners?.length === 1 ? '' : 's'})` : ''}`)
   if (on && !funnel) say(`Private address (only your Tailscale devices): ${publicUrl(ts.dnsName, port)}`)
   else say(`Public address: ${funnel ? publicUrl(ts.dnsName, port) : 'off'}`)
-  const background = deps.exists(jobs.file('hermes')) && jobs.loaded('hermes')
+  const background = (deps.exists(jobs.file('hermes')) && jobs.loaded('hermes'))
+    || Boolean(bg && deps.exists(bg.file('hermes')) && bg.loaded('hermes'))
   if (background) say('Hermes: running in the background (started by this setup)')
   return { gatekeeper: loaded, url: on ? publicUrl(ts.dnsName, port) : null, private: on && !funnel, background }
 }
@@ -851,6 +1016,8 @@ export async function status(deps) {
 export async function off(deps) {
   const say = (line) => deps.log(line)
   const jobs = jobManager(deps)
+  const bg = deps.platform === 'linux' && jobs.kind === 'systemd' ? backgroundJobs(deps) : null
+  const managers = bg ? [jobs, bg] : [jobs]
   const cfg = readEdgeConfig(deps)
   const cli = findTailscale(deps)
   if (cli && cfg) {
@@ -860,16 +1027,28 @@ export async function off(deps) {
     if (port && funnelOn(ts, port)) { deps.run(cli, ['funnel', `--https=${port}`, 'off']); say(`  ✓ Public address ${publicUrl(ts.dnsName, port)} is off`) }
     else if (port && servesEdge(ts, port, edgePort)) { deps.run(cli, ['serve', `--https=${port}`, 'off']); say(`  ✓ Private address ${publicUrl(ts.dnsName, port)} is off`) }
   }
-  if (jobs.loaded('edge') || deps.exists(jobs.file('edge'))) { jobs.remove('edge'); say('  ✓ Gatekeeper stopped') }
+  let stoppedEdge = false
+  for (const m of managers) {
+    if (m.loaded('edge') || deps.exists(m.file('edge'))) { await m.remove('edge'); stoppedEdge = true }
+  }
+  if (stoppedEdge) say('  ✓ Gatekeeper stopped')
   if (oldInstall(deps)?.loaded) { deps.run('/bin/launchctl', ['bootout', `gui/${deps.uid}/${OLD_EDGE_LABEL}`]); say('  ✓ Gatekeeper stopped') }
   // The background Hermes, if this setup started it: everything it added comes off.
-  if (deps.exists(jobs.file('hermes'))) {
-    jobs.remove('hermes')
+  let stoppedHermes = false
+  for (const m of managers) {
+    if (m.loaded('hermes') || deps.exists(m.file('hermes'))) { await m.remove('hermes'); stoppedHermes = true }
+  }
+  if (stoppedHermes) {
     say('  ✓ Hermes no longer runs in the background (this setup had started it). Start it yourself any time with: hermes dashboard')
   }
   // This account's own Tailscale, if this setup installed it: stopped, kept signed in for a later setup.
-  if (deps.platform === 'linux' && deps.exists(jobs.file('tailscale'))) {
-    jobs.remove('tailscale')
+  let stoppedTailscale = false
+  if (deps.platform === 'linux') {
+    for (const m of managers) {
+      if (m.loaded('tailscale') || deps.exists(m.file('tailscale'))) { await m.remove('tailscale'); stoppedTailscale = true }
+    }
+  }
+  if (stoppedTailscale) {
     say('  ✓ This account\'s own Tailscale is stopped (setting up again starts it, still signed in)')
   }
   say('Your computer is reachable again only the way it was before (Tailscale or your network). Nous registration stays; remove it at https://portal.nousresearch.com/local-dashboards if you like.')
@@ -882,8 +1061,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   // An unknown flag (--help, a typo) prints usage instead of running setup.
   const reach = args.includes('--private') ? 'private' : args.includes('--public') ? 'public' : undefined
   const both = args.includes('--private') && args.includes('--public')
-  const work = both || args.some((a) => a.startsWith('-') && !['--dry-run', '--agent', '--private', '--public'].includes(a)) ? null : command === 'status' ? status(deps) : command === 'off' ? off(deps) : command === 'setup' ? setup(deps, { dryRun: args.includes('--dry-run'), reach }) : null
-  if (!work) { console.error('usage: node hermes-hq-connect.mjs [setup|status|off] [--dry-run] [--agent] [--private|--public]'); process.exit(64) }
+  const noSystemd = args.includes('--no-systemd')
+  const work = both || args.some((a) => a.startsWith('-') && !['--dry-run', '--agent', '--private', '--public', '--no-systemd'].includes(a)) ? null : command === 'status' ? status(deps) : command === 'off' ? off(deps) : command === 'setup' ? setup(deps, { dryRun: args.includes('--dry-run'), reach, noSystemd }) : null
+  if (!work) { console.error('usage: node hermes-hq-connect.mjs [setup|status|off] [--dry-run] [--agent] [--private|--public] [--no-systemd]'); process.exit(64) }
   work.catch((error) => {
     if (error instanceof NextStep) { console.log('\n' + nextStepText(error)); process.exit(error.code) }
     if (error instanceof Stop) { console.error('\n' + error.message); process.exit(error.code) }
